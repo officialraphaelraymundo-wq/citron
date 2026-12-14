@@ -141,7 +141,10 @@ static VkResult create_mapped_buffer(Compute *c,uint32_t bytes,int transfer) {
         int cached=(properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)!=0;
         // The resident buffer handles GPU arithmetic. Readback spans also
         // carry tens of KiB of features per accepted token back to the CPU.
-        int score=transfer ? 2*cached + !local : local;
+        // CITRON_HOST_STAGING=1 keeps the upload staging arena in system RAM,
+        // so the arena is not resident twice in VRAM while it is uploaded.
+        int host_staging=getenv("CITRON_HOST_STAGING") && getenv("CITRON_HOST_STAGING")[0]=='1';
+        int score=transfer ? 2*cached + !local : (host_staging ? !local : local);
         if (score>best) { i=j; best=score; }
     }
     if (i == mem.memoryTypeCount) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
