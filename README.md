@@ -11,6 +11,8 @@ At commit `8ecd8fb`, Citron achieved the following throughput (tokens/s) with 65
 
 [Benchmark details, near-full-window results, comparisons with llama.cpp and Strata, and reproduction commands](benchmark.md)
 
+> **AMD RDNA4 / 16 GB GPU Fork (`rdna4` branch):** Runs `Qwen4-35B-A3B` on an RX 9070 XT (`gfx12`) at **64K–128K context** and **150–169 tokens/s**. Includes RDNA4 shader fixes and `CITRON_HOST_STAGING=1` to prevent Video RAM (VRAM) overflow during model load. Built collaboratively with **Gemini 4 Carbon**, **Gemini 4 Neon**, and **Claude 5.5**. See **[docs/RDNA4.md](docs/RDNA4.md)** for benchmarks, 16 GB VRAM setup, `systemd` auto-start, and OpenCode config.
+
 ## Build
 
 Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, SPIR-V Tools, Git LFS, and `unzip`. The chat UI also requires the Ruby `webrick` gem.
