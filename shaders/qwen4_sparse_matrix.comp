@@ -32,9 +32,11 @@ void main() {
     if(begin>last) return;
 #endif
     MAT(gl_MatrixUseA) q[4];
+    bool gfx12=q[0].length()==8;
+    uint k_base=gfx12 ? (lane/16)*8 : 0;
     [[unroll]] for(uint k=0;k<4;k++) {
-        [[unroll]] for(uint i=0;i<16;i++) {
-            float x=uintBitsToFloat(w[p.q+((token*p.heads+kv*8+min(col,7))*256)+wave*64+k*16+i]);
+        [[unroll]] for(uint i=0;i<q[k].length();i++) {
+            float x=uintBitsToFloat(w[p.q+((token*p.heads+kv*8+min(col,7))*256)+wave*64+k*16+k_base+i]);
             q[k][i]=float16_t(x);
         }
     }
@@ -51,21 +53,30 @@ void main() {
         vec2 vs=unpackHalf2x16(private_words[p.v+at+64+wave]);
         for(uint i=0;i<8;i++) codes[wave][col][(lane/16)*8+i]=private_words[p.v+off+(lane/16)*8+i];
         ACC s=ACC(0.0);
-        float first_dot[4];
+        float first_dot[8];
         [[unroll]] for(uint k=0;k<4;k++) {
             MAT(gl_MatrixUseB) b;
-            [[unroll]] for(uint j=0;j<4;j++) {
-                int bits=int(private_words[p.k+off+k*4+j]);
+            [[unroll]] for(uint j=0;j<b.length()/4;j++) {
+                int bits=int(private_words[p.k+off+k*4+k_base/4+j]);
                 [[unroll]] for(uint i=0;i<4;i++) b[4*j+i]=float16_t(bitfieldExtract(bits,int(i*8),8));
             }
             // Scales vary by cache row and by 32-channel block.
             if(k%2==0) s=ACC(0.0);
             s=coopMatMulAdd(q[k],b,s);
             if(k%2==1) {
-                [[unroll]] for(uint e=0;e<4;e++) {
-                    uint h=e*2+lane/16;
-                    if(k==1) first_dot[e]=s[e]*ks.x;
-                    else dots[wave][h][col]=first_dot[e]+s[e]*ks.y;
+                if(gfx12) {
+                    if(lane<16) {
+                        [[unroll]] for(uint e=0;e<8;e++) {
+                            if(k==1) first_dot[e]=s[e]*ks.x;
+                            else dots[wave][e][col]=first_dot[e]+s[e]*ks.y;
+                        }
+                    }
+                } else {
+                    [[unroll]] for(uint e=0;e<4;e++) {
+                        uint h=e*2+lane/16;
+                        if(k==1) first_dot[e]=s[e]*ks.x;
+                        else dots[wave][h][col]=first_dot[e]+s[e]*ks.y;
+                    }
                 }
             }
         }
@@ -87,18 +98,24 @@ void main() {
             float down=ldexp(1.0,exponent-12);
             // Apply the per-position scale before the matrix product. A wave
             // broadcasts its 16 scale values from the lanes owning each row.
-            [[unroll]] for(uint i=0;i<16;i++) {
-                float scale=subgroupBroadcast(vs[group],i);
-                a[i]=float16_t(prob[min(col,7)][i]*(scale*up));
+            float pos_scale[16];
+            [[unroll]] for(uint i=0;i<16;i++) pos_scale[i]=subgroupBroadcast(vs[group],i);
+            [[unroll]] for(uint i=0;i<a.length();i++) {
+                uint pos_idx=k_base+i;
+                a[i]=float16_t(prob[min(col,7)][pos_idx]*(pos_scale[pos_idx]*up));
             }
             [[unroll]] for(uint j=0;j<2;j++) {
                 MAT(gl_MatrixUseB) b;
-                [[unroll]] for(uint i=0;i<16;i++)
-                    b[i]=float16_t(bitfieldExtract(int(codes[wave][i][group*8+j*4+col/4]),int(col%4)*8,8));
+                [[unroll]] for(uint i=0;i<b.length();i++)
+                    b[i]=float16_t(bitfieldExtract(int(codes[wave][k_base+i][group*8+j*4+col/4]),int(col%4)*8,8));
                 uint tile=group*2+j;
                 ACC prod=ACC(0.0);
                 prod=coopMatMulAdd(a,b,prod);
-                [[unroll]] for(uint e=0;e<4;e++) acc[tile][e]=acc[tile][e]*corr[2*e+lane/16]+prod[e]*down;
+                if(gfx12) {
+                    if(lane<16) [[unroll]] for(uint e=0;e<8;e++) acc[tile][e]=acc[tile][e]*corr[e]+prod[e]*down;
+                } else {
+                    [[unroll]] for(uint e=0;e<4;e++) acc[tile][e]=acc[tile][e]*corr[2*e+lane/16]+prod[e]*down;
+                }
             }
         }
         // Each wave owns its V codes. The first workgroup barrier of the next
@@ -107,17 +124,33 @@ void main() {
     }
 #ifdef FUSE_GATE
     barrier();
-    [[unroll]] for(uint j=0;j<4;j++) [[unroll]] for(uint e=0;e<4;e++) {
-        uint h=2*e+lane/16,head=kv*8+h,c=wave*64+j*16+col;
-        float gate=uintBitsToFloat(w[p.gate+((token*p.heads+head)*2+1)*256+c]);
-        float v=(acc[j][e]/den[h])*(1.0/(1.0+exp(-gate)));
-        w[p.result+(token*p.heads+head)*256+c]=floatBitsToUint(v);
+    if(gfx12) {
+        if(lane<16) [[unroll]] for(uint j=0;j<4;j++) [[unroll]] for(uint e=0;e<8;e++) {
+            uint h=e,head=kv*8+h,c=wave*64+j*16+col;
+            float gate=uintBitsToFloat(w[p.gate+((token*p.heads+head)*2+1)*256+c]);
+            float v=(acc[j][e]/den[h])*(1.0/(1.0+exp(-gate)));
+            w[p.result+(token*p.heads+head)*256+c]=floatBitsToUint(v);
+        }
+    } else {
+        [[unroll]] for(uint j=0;j<4;j++) [[unroll]] for(uint e=0;e<4;e++) {
+            uint h=2*e+lane/16,head=kv*8+h,c=wave*64+j*16+col;
+            float gate=uintBitsToFloat(w[p.gate+((token*p.heads+head)*2+1)*256+c]);
+            float v=(acc[j][e]/den[h])*(1.0/(1.0+exp(-gate)));
+            w[p.result+(token*p.heads+head)*256+c]=floatBitsToUint(v);
+        }
     }
 #else
     uint base=p.scratch+sub*p.stride+(kv*8*p.splits+part)*258;
-    [[unroll]] for(uint j=0;j<4;j++) [[unroll]] for(uint e=0;e<4;e++) {
-        uint h=2*e+lane/16;
-        w[base+h*p.splits*258+wave*64+j*16+col]=floatBitsToUint(acc[j][e]);
+    if(gfx12) {
+        if(lane<16) [[unroll]] for(uint j=0;j<4;j++) [[unroll]] for(uint e=0;e<8;e++) {
+            uint h=e;
+            w[base+h*p.splits*258+wave*64+j*16+col]=floatBitsToUint(acc[j][e]);
+        }
+    } else {
+        [[unroll]] for(uint j=0;j<4;j++) [[unroll]] for(uint e=0;e<4;e++) {
+            uint h=2*e+lane/16;
+            w[base+h*p.splits*258+wave*64+j*16+col]=floatBitsToUint(acc[j][e]);
+        }
     }
     if(tid<8) {
         uint dst=base+tid*p.splits*258;

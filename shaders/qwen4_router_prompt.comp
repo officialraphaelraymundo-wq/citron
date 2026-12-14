@@ -26,7 +26,7 @@ void main() {
         [[unroll]] for(uint r=0;r<rows;r++) weights[r]=uintBitsToFloat(private_words[p.weights+(row+r)*p.cols+i]);
         [[unroll]] for(uint t=0;t<8;t++) {
             float x=uintBitsToFloat(OPERAND_WORD(1,p.x,(first+t)*p.cols+i));
-            [[unroll]] for(uint r=0;r<rows;r++) sums[r][t]+=weights[r]*x;
+            [[unroll]] for(uint r=0;r<rows;r++) sums[r][t]=fma(weights[r],x,sums[r][t]);
         }
     }
     [[unroll]] for(uint r=0;r<rows;r++) [[unroll]] for(uint t=0;t<8;t++) {

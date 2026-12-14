@@ -83,8 +83,11 @@ void main() {
     }
     // Adjacent lanes own adjacent output channels. Each 16-lane group holds
     // a complete 32-channel Q8 block for one routed job.
+    MAT(float16_t,gl_MatrixUseA) layout_probe;
+    bool gfx12=layout_probe.length()==8;
     [[unroll]] for(uint i=0;i<2;i++) [[unroll]] for(uint e=0;e<8;e++) {
-        uint t=(wave/2)*32+i*16+e*2+lane/16,row=row0+(wave%2)*32+lane%16;
+        uint acc_r=gfx12 ? (lane/16)*8+e : e*2+lane/16;
+        uint t=(wave/2)*32+i*16+acc_r,row=row0+(wave%2)*32+lane%16;
         uint job=jobs[min(t,n-1)];
         if(second_format==0) {
             if(t<n) {

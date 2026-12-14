@@ -24,8 +24,9 @@ void main() {
         }
         for(uint k=0;k<128;k+=16) {
             MAT(float16_t,gl_MatrixUseA) hi,lo;
-            [[unroll]] for(uint i=0;i<16;i++) {
-                float x=uintBitsToFloat(w[query+k+i]);
+            uint k_base=hi.length()==8 ? (lane/16)*8 : 0;
+            [[unroll]] for(uint i=0;i<hi.length();i++) {
+                float x=uintBitsToFloat(w[query+k+k_base+i]);
                 // Split at the binary16 significand boundary while both parts
                 // are still FP32. A half round trip can lose the correction.
                 float upper=uintBitsToFloat(floatBitsToUint(x)&0xffffe000u);
@@ -35,8 +36,8 @@ void main() {
             }
             [[unroll]] for(uint j=0;j<4;j++) {
                 MAT(float16_t,gl_MatrixUseB) b;
-                uint off=p.keys+min(base+j*16+col,end-1)*64+k/2;
-                [[unroll]] for(uint i=0;i<8;i++) {
+                uint off=p.keys+min(base+j*16+col,end-1)*64+(k+k_base)/2;
+                [[unroll]] for(uint i=0;i<b.length()/2;i++) {
                     f16vec2 pair=unpackFloat2x16(private_words[off+i]);
                     b[2*i]=pair.x; b[2*i+1]=pair.y;
                 }
@@ -44,8 +45,12 @@ void main() {
                 correction[j]=coopMatMulAdd(lo,b,correction[j]);
             }
         }
-        [[unroll]] for(uint j=0;j<4;j++) [[unroll]] for(uint e=0;e<8;e++)
-            sums[head][2*e+lane/16][j*16+col]=max(0,acc[j][e]+correction[j][e]*(1.0/1024.0));
+        MAT(float16_t,gl_MatrixUseA) layout_probe;
+        bool gfx12=layout_probe.length()==8;
+        [[unroll]] for(uint j=0;j<4;j++) [[unroll]] for(uint e=0;e<8;e++) {
+            uint r=gfx12 ? (lane/16)*8+e : 2*e+lane/16;
+            sums[head][r][j*16+col]=max(0,acc[j][e]+correction[j][e]*(1.0/1024.0));
+        }
         barrier();
         for(uint i=tid;i<16*64;i+=128) {
             uint t=first+i/64,pool=base+i%64;

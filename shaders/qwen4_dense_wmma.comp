@@ -89,9 +89,12 @@ void main() {
         }
         barrier();
     }
+    MAT(float16_t,gl_MatrixUseA) layout_probe;
+    bool gfx12=layout_probe.length()==8;
 #ifdef FUSE_HC
     [[unroll]] for(uint i=0;i<2;i++) [[unroll]] for(uint e=0;e<8;e++) {
-        uint t=token+(wave/2)*32+i*16+2*e+lane/16,c=channel+(wave%2)*16+lane%16;
+        uint acc_r=gfx12 ? (lane/16)*8+e : 2*e+lane/16;
+        uint t=token+(wave/2)*32+i*16+acc_r,c=channel+(wave%2)*16+lane%16;
         float mixed=0.0;
         [[unroll]] for(uint stream=0;stream<4;stream++) {
             float x=uintBitsToFloat(w[p.x+(t*4+stream)*2048+c]);
@@ -101,7 +104,8 @@ void main() {
     }
 #else
     [[unroll]] for(uint i=0;i<TOKEN_PANELS;i++) [[unroll]] for(uint j=0;j<2;j++) [[unroll]] for(uint e=0;e<8;e++) {
-        uint t=token+(wave%2)*(TOKEN_PANELS*16)+i*16+2*e+lane/16,r=row+(wave/2)*32+j*16+lane%16;
+        uint acc_r=gfx12 ? (lane/16)*8+e : 2*e+lane/16;
+        uint t=token+(wave%2)*(TOKEN_PANELS*16)+i*16+acc_r,r=row+(wave/2)*32+j*16+lane%16;
         uint at=t*p.rows+r;
         float v=acc[i*2+j][e];
         if(p.inv!=0) v*=uintBitsToFloat(w[p.inv+t]);

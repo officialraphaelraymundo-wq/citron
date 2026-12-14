@@ -13,9 +13,9 @@ void pool_index_key() {
         for(uint i=lane;i<512;i+=64) w[p.m+i]=w[p.b+i];
 #endif
     if(slot!=3) return;
-    float ss=0;
+    precise float ss=0;
     for(uint i=lane;i<128;i+=64) {
-        float v=0.25*(readf(p.b+i)+readf(p.b+128+i)+readf(p.b+256+i)+readf(p.a+i));
+        precise float v=0.25*(readf(p.b+i)+readf(p.b+128+i)+readf(p.b+256+i)+readf(p.a+i));
         pooled_dims[i]=v; ss+=v*v;
     }
     write_pool(ss,pos,p.c,p.e,p.f,p.g,p.h);
@@ -26,7 +26,7 @@ void score_pools() {
     if(n<=p.e) return;
     for(uint first=row*4;first<n;first+=gl_NumWorkGroups.x*4) {
         uint block=first+lane/16, t=lane%16;
-        vec4 s=vec4(0);
+        precise vec4 s=vec4(0);
         if(block<n) for(uint j=t;j<64;j+=16) {
             vec2 key=unpackHalf2x16(w[p.b+block*64+j]);
             for(uint h=0;h<4;h++) {
@@ -390,9 +390,9 @@ void qwen4_op() {
         float ss=0;
         for(uint i=lane;i<p.c;i+=64) {
             float x=readf(p.a+row*p.c+i);
-            ss+=x*x;
+            ss=fma(x,x,ss);
         }
-        float inv=inversesqrt(sum64(ss)/float(p.c)+uintBitsToFloat(p.d));
+        precise float inv=inversesqrt(sum64(ss)/float(p.c)+uintBitsToFloat(p.d));
         if(lane==0) put(p.b+row,inv);
         return;
     }
@@ -402,18 +402,22 @@ void qwen4_op() {
     if(p.op==34) { delta(); return; }
     if(p.op==33) {
         uint q=p.a+(row%p.k)*128, k=q+p.k*128;
-        float qs=0, ks=0;
-        for(uint t=lane;t<128;t+=64) {
-            float x=readf(q+t), y=readf(k+t);
-            qs+=x*x; ks+=y*y;
-        }
-        float qscale=inversesqrt(sum64(qs)+uintBitsToFloat(p.l))*inversesqrt(128.0);
-        float kscale=inversesqrt(sum64(ks)+uintBitsToFloat(p.l));
+        float x0=readf(q+lane), x1=readf(q+lane+64);
+        float y0=readf(k+lane), y1=readf(k+lane+64);
+        precise float x0sq=x0*x0, y0sq=y0*y0;
+        float qs=fma(x1,x1,x0sq), ks=fma(y1,y1,y0sq);
+        precise float qsum=sum64(qs)+uintBitsToFloat(p.l), ksum=sum64(ks)+uintBitsToFloat(p.l);
+        precise float qscale=inversesqrt(qsum)*inversesqrt(128.0);
+        precise float kscale=inversesqrt(ksum);
         if(lane==0) {
-            float a=readf(p.b+row)+readf(p.d+row);
+            const float LOG2E=1.4426950408889634, LN2=0.6931471805599453;
+            precise float a=readf(p.b+row)+readf(p.d+row);
+            precise float softplus=fma(log2(1.0+exp(-abs(a))),LN2,max(a,0.0));
+            precise float sa=readf(p.e+row)*LOG2E;
+            precise float decay_arg=sa*softplus;
             put(p.g+4*row,qscale);
             put(p.g+4*row+1,kscale);
-            put(p.g+4*row+2,exp(readf(p.e+row)*(max(a,0.0)+log(1.0+exp(-abs(a))))));
+            put(p.g+4*row+2,exp2(decay_arg));
             put(p.g+4*row+3,sigmoid(readf(p.c+row)));
         }
         return;
@@ -427,22 +431,22 @@ void qwen4_op() {
     } else if(p.op==22 && idx<p.d) {
         float v=0;
         for(uint h=0;h<p.e;h++)
-            v+=readf(p.a+h*p.d+idx)*sigmoid(readf(p.b+h*p.d+idx));
+            v=fma(readf(p.a+h*p.d+idx),sigmoid(readf(p.b+h*p.d+idx)),v);
         put(p.c+idx,v/float(p.e));
     } else if(p.op==23 && idx<p.e*p.f) {
-        float gate=2*sigmoid(readf(p.c+idx/p.e)/float(p.f));
-        put(p.d+idx,readf(p.a+idx)+gate*readf(p.b+idx%p.e));
+        float gate=2*(1.0/(1.0+exp(-readf(p.c+idx/p.e)/float(p.f))));
+        put(p.d+idx,fma(gate,readf(p.b+idx%p.e),readf(p.a+idx)));
     } else if(p.op==24 && idx<p.d) {
         put(p.c+idx,sigmoid(readf(p.a+idx))*readf(p.b+idx));
     } else if(p.op==25) {
         float s=0;
-        for(uint c=lane;c<p.d;c+=64) s+=readf(p.a+row*p.d+c)*readf(p.b+c);
+        for(uint c=lane;c<p.d;c+=64) s=fma(readf(p.a+row*p.d+c),readf(p.b+c),s);
         s=sum64(s);
         if(lane==0) put(p.c+row,s);
     } else if(p.op==26 && idx<p.e) {
-        float v=0;
-        for(uint i=0;i<p.f;i++) v+=readf(p.a+i*p.e+idx)*readf(p.b+i);
-        put(p.d+idx,v+sigmoid(readf(p.g))*readf(p.c+idx));
+        precise float v=0;
+        for(uint i=0;i<p.f;i++) v=fma(readf(p.a+i*p.e+idx),readf(p.b+i),v);
+        put(p.d+idx,fma(sigmoid(readf(p.g)),readf(p.c+idx),v));
     } else if(p.op==27) {
         float s=0;
         for(uint c=lane;c<p.e;c+=64) s+=readf(p.a+row*p.e+c)*readf(p.b+row*p.e+c);
