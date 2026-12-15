@@ -11,7 +11,7 @@ At commit `8ecd8fb`, Citron achieved the following throughput (tokens/s) with 65
 
 [Benchmark details, near-full-window results, comparisons with llama.cpp and Strata, and reproduction commands](benchmark.md)
 
-> **AMD RDNA4 / 16 GB GPU Fork (`rdna4` branch):** Runs `Qwen4-35B-A3B` on an RX 9070 XT (`gfx12`) at **64K–128K context** and **150–169 tokens/s**. Includes RDNA4 shader fixes and `CITRON_HOST_STAGING=1` to prevent Video RAM (VRAM) overflow during model load. Built collaboratively with **Gemini 4 Carbon**, **Gemini 4 Neon**, and **Claude 5.5**. See **[docs/RDNA4.md](docs/RDNA4.md)** for benchmarks, 16 GB VRAM setup, `systemd` auto-start, and OpenCode config.
+> **AMD RDNA4 / 16 GB GPU Fork (`rdna4` branch):** Runs `Qwen4-35B-A3B` on an RX 9070 XT (`gfx12`) at **64K–256K context** next to a live desktop. Includes RDNA4 shader fixes, `CITRON_HOST_STAGING=1` to prevent Video RAM (VRAM) overflow during model load, a 4-bit K/V cache option, and a compute-only GPU queue that keeps the desktop smooth while Citron works. Decode runs at **150–169 tokens/s** on the graphics queue and about 12% slower on the compute-only queue, which is the default. Built collaboratively with **Gemini 4 Carbon**, **Gemini 4 Neon**, **Claude 5.5**, and **Claude Opus 5.5**. See **[docs/RDNA4.md](docs/RDNA4.md)** for benchmarks, 16 GB VRAM setup, `systemd` auto-start, OpenCode config, and the AI disclosure.
 
 ## Build
 

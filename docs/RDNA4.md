@@ -1,6 +1,6 @@
 # Citron on AMD RDNA4 (RX 9070 XT / 16 GB VRAM)
 
-This fork runs [Citron](https://github.com/kazuho/citron) cleanly on **AMD RDNA4 (`gfx12` / RX 9070 XT) 16 GB GPUs** at **64K–256K context** and **150–169 tokens/s**, alongside a live Linux desktop. It fixes two RDNA4 shader bugs and adds a host-memory staging option so 16 GB cards do not overflow Video RAM (VRAM) during model load.
+This fork runs [Citron](https://github.com/kazuho/citron) cleanly on **AMD RDNA4 (`gfx12` / RX 9070 XT) 16 GB GPUs** at **64K–256K context**, alongside a live Linux desktop. It fixes two RDNA4 shader bugs, adds a host-memory staging option so 16 GB cards do not overflow Video RAM (VRAM) during model load, and runs on a compute-only GPU queue so the desktop stays smooth while Citron works. Decode runs at **150–169 tokens/s** on the graphics queue and about 12% slower on the compute-only queue, which is the default (see section 6).
 
 ## Tested System
 
@@ -66,6 +66,31 @@ The token embeddings and the n-gram table stay in system RAM, and the multi-toke
 - **`--kv-cache-k q4 --kv-cache-v q4`** also stores keys as 4-bit codes: 6.25 KiB per token. Q4 keys require Q4 values.
 - **Q8 stays the default**, and its results are bit-identical to before this change. Each shader that reads the cache has one build per format (`*_k8v4` and `*_k4v4` in `ext/citron/shaders.mk`). The cache writer takes the format at run time. DFlash2 does not support a 4-bit cache.
 - **Startup VRAM check (`lib/citron/vram.rb`):** When the graph does not fit in the VRAM that other programs leave free, Citron logs `citron: warning: the model needs N MiB of VRAM, but other programs leave M MiB free`. In that state, decode fell from ~150 to ~25 tokens/s in our tests, and Citron reported no other error. The driver probably moved the 407 MiB output-head buffer to system RAM, because the board counter came up short by about that size and decode ran at PCIe speed.
+
+### 6. Responsive Desktop: Compute-Only Queue at Low Priority (`src/compute.c`)
+
+Citron used to send its GPU work to the first Vulkan queue family that supports compute. On AMD's RADV driver that is family 0, the **graphics queue**, which the desktop compositor also draws with. While Citron read a long prompt, a desktop GPU job waited about 250 ms for its turn (median), so typing and scrolling stuttered.
+
+- **Compute-only queue:** Citron now prefers a queue family that has compute but not graphics (family 1 on the RX 9070 XT). The GPU runs that queue alongside the graphics queue, so the desktop no longer waits behind Citron.
+- **Low priority:** Citron asks for low global priority through `VK_KHR_global_priority`. The amdgpu kernel driver lets any process request normal priority or lower, so this needs no extra permissions.
+- **Startup log:** Citron prints `citron: Vulkan queue family 1 (compute-only), low priority` when it creates the GPU device. After the first request, `journalctl --user -u citron` shows it.
+- **Switching back needs no rebuild:** `CITRON_QUEUE=graphics` restores the old queue, and `CITRON_QUEUE_PRIORITY=default` restores the driver's default (medium) priority.
+
+The cost is speed. Measured on the RX 9070 XT under KDE Plasma 6.6 (Wayland) at 160K context, with Q4 keys and values and `--prefill-batch 1024`, three runs per setting:
+
+| Measurement | Graphics queue (old) | Compute queue, default priority | **Compute queue, low priority (default)** |
+|---|---:|---:|---:|
+| Desktop GPU job wait while Citron reads a 100K-token prompt (median / 99th percentile) | 250 / 272 ms | 0.11 / 0.62 ms | **0.10 / 0.62 ms** |
+| Desktop frames missed at 60 Hz during that prompt | 75% | 0% | **0%** |
+| Decode, short prompt | 149–153 tok/s | 122–135 tok/s | 131–137 tok/s |
+| Decode with ~100K tokens of context | 148–150 tok/s | 126–132 tok/s | 125–133 tok/s |
+| Prefill, 100K-token prompt | 3,697 tok/s | 3,594 tok/s | 3,593 tok/s |
+
+- **Decode is ~12% slower and prefill ~3% slower on the compute queue.** Low priority adds no cost. GPU clocks (~3.1–3.26 GHz) and the power profile are the same on both queues. The likely cause is a higher fixed cost per GPU dispatch on the compute queue, which hurts decode (many small dispatches per token) more than prefill (fewer, larger ones). This has not been confirmed with a profiler.
+- **Results do not change:** a greedy (temperature 0) answer was byte-identical on both queues.
+- **How the desktop wait was measured:** a small Vulkan program submitted a tiny buffer-fill job to the graphics queue every 16 ms and timed each one, as a stand-in for an app drawing a frame. With the GPU otherwise idle, each job takes ~0.2 ms.
+
+On a headless machine, or when decode speed matters more than a smooth desktop, set `CITRON_QUEUE=graphics`.
 
 ---
 
@@ -252,13 +277,16 @@ Environment=CITRON_CONTEXT=229376
 Environment=CITRON_PREFILL_BATCH=1024
 Environment=CITRON_KV_CACHE_K=q4
 Environment=CITRON_KV_CACHE_V=q4
+Environment=CITRON_CACHE_SESSIONS=8
 Environment=CITRON_MODEL=%h/models/citron/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-ExecStart=/usr/bin/ruby %h/src/citron-rx9070xt/bin/citron --listen 127.0.0.1:${CITRON_PORT} --context-size ${CITRON_CONTEXT} --prefill-batch ${CITRON_PREFILL_BATCH} --kv-cache-k ${CITRON_KV_CACHE_K} --kv-cache-v ${CITRON_KV_CACHE_V} --model ${CITRON_MODEL}
+ExecStart=/usr/bin/ruby %h/src/citron-rx9070xt/bin/citron --listen 127.0.0.1:${CITRON_PORT} --context-size ${CITRON_CONTEXT} --prefill-batch ${CITRON_PREFILL_BATCH} --kv-cache-k ${CITRON_KV_CACHE_K} --kv-cache-v ${CITRON_KV_CACHE_V} --cache-sessions ${CITRON_CACHE_SESSIONS} --model ${CITRON_MODEL}
 ExecStartPost=/bin/bash -c 'for i in $(seq 1 120); do curl -sf --noproxy 127.0.0.1 "http://127.0.0.1:${CITRON_PORT}/health" >/dev/null && exit 0; sleep 1; done; exit 1'
 TimeoutStartSec=180
 ```
 
 This example uses 224K, which leaves room for a desktop that uses up to ~1.29 GB of VRAM (a browser, a chat app and Steam). With a desktop under ~1.05 GB, 256K (`262,144`) also fits. For other setups, choose a row from [Context Limits on 16 GB](#context-limits-on-16-gb---prefill-batch-1024). Check `journalctl --user -u citron` for the VRAM warning after the first request.
+
+`--cache-sessions 8` keeps more conversations cached. Between turns, coding agents can send several short requests with other prompts. Citron keeps 4 sessions by default and drops the oldest, so after a few of those requests the main conversation is gone and its next turn is read again from scratch, which takes about 40 s at 150K tokens. With 8 sessions, a 30K-token prompt sent again after 5 other prompts came back fully cached (30,010 of 30,011 tokens). Cached sessions are kept in system RAM within `--cache-ram` (default 8 GiB); a 155K-token session with Q4 keys and values takes about 1 GiB.
 
 `WorkingDirectory` and `ExecStart` must point at your checkout. If you move the checkout, update both paths and run `systemctl --user daemon-reload`. Otherwise every request fails with `Errno::ENOENT` for `build/iq-tables.bin`. To rebuild the native extension after a move, delete `build/citron-native` first, because its CMake cache stores the old path.
 
@@ -308,3 +336,5 @@ Add Citron to `~/.config/opencode/opencode.json` and set it as the default model
 ## AI Disclosure
 
 This fork's RDNA4 shader fixes, host-memory staging patch, diagnostics, and documentation were built collaboratively using **Gemini 4 Carbon**, **Gemini 4 Neon**, and **Claude 5.5**. All code changes and benchmarks were executed and verified directly on RX 9070 XT hardware.
+
+The compute-only queue change (section 6), its measurements, and the `--cache-sessions` advice in the `systemd` section were written by **Claude Opus 5.5** (Anthropic) in Claude Code at the maintainer's request, and measured on the maintainer's RX 9070 XT. The commit that adds them names the model in a `Co-Authored-By` line.

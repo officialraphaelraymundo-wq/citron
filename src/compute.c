@@ -205,6 +205,17 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
     return VK_ERROR_INITIALIZATION_FAILED;
 }
 
+static int has_device_extension(VkPhysicalDevice gpu, const char *name) {
+    uint32_t n = 0;
+    if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &n, NULL) != VK_SUCCESS || !n) return 0;
+    VkExtensionProperties *all = calloc(n, sizeof(*all));
+    int found = 0;
+    if (all && vkEnumerateDeviceExtensionProperties(gpu, NULL, &n, all) == VK_SUCCESS)
+        for (uint32_t i = 0; i < n && !found; ++i) found = !strcmp(all[i].extensionName, name);
+    free(all);
+    return found;
+}
+
 int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes) {
     device_error[0] = 0;
     Compute *c = calloc(1, sizeof(*c));
@@ -241,11 +252,31 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         if (!families) { rc = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, families);
         while (family < n && !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++family;
+        // Prefer a compute-only queue family. On AMD the first compute-capable family is
+        // the graphics queue the desktop compositor draws with, so long prefill batches there
+        // stall the whole desktop. CITRON_QUEUE=graphics restores the old choice.
+        const char *queue_choice = getenv("CITRON_QUEUE");
+        if (!queue_choice || strcmp(queue_choice, "graphics"))
+            for (uint32_t i = family; i < n; ++i)
+                if ((families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+                    family = i;
+                    break;
+                }
+        int graphics_family = family < n && (families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT);
         timestamps = family < n && families[family].timestampValidBits == 64;
         free(families);
         if (family == n) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
         float priority = 1;
-        VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        // Low global priority lets the compositor and other apps go first. The amdgpu
+        // kernel driver lets any process ask for normal priority or lower, so this needs
+        // no extra permissions. CITRON_QUEUE_PRIORITY=default keeps the driver's default.
+        const char *priority_choice = getenv("CITRON_QUEUE_PRIORITY");
+        int low_priority = (!priority_choice || !strcmp(priority_choice, "low")) &&
+                           has_device_extension(gpu, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
+        VkDeviceQueueGlobalPriorityCreateInfoKHR global = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
+            .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR};
+        VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .pNext = low_priority ? &global : NULL,
             .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
         VkPhysicalDeviceVulkan13Features v13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
         VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v13};
@@ -276,12 +307,25 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
             .storageBuffer16BitAccess = cooperative, .pNext = &v12};
         if (!cooperative) v12.pNext = NULL;
         v13.pNext = &v11;
-        const char *extensions[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
+        const char *extensions[2];
+        uint32_t extension_count = 0;
+        if (cooperative) extensions[extension_count++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+        if (low_priority) extensions[extension_count++] = VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME;
         VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .pNext = &v13,
-            .enabledExtensionCount = cooperative ? 1u : 0u, .ppEnabledExtensionNames = extensions};
-        CHECK(vkCreateDevice(gpu, &di, NULL, &c->device));
+            .enabledExtensionCount = extension_count, .ppEnabledExtensionNames = extensions};
+        rc = vkCreateDevice(gpu, &di, NULL, &c->device);
+        if (rc == VK_ERROR_NOT_PERMITTED_KHR && low_priority) {
+            // Not allowed here: fall back to the driver's default priority.
+            low_priority = 0;
+            qi.pNext = NULL;
+            di.enabledExtensionCount = cooperative ? 1u : 0u;
+            rc = vkCreateDevice(gpu, &di, NULL, &c->device);
+        }
+        if (rc != VK_SUCCESS) goto fail;
         vkGetDeviceQueue(c->device, family, 0, &c->queue);
+        fprintf(stderr, "citron: Vulkan queue family %u (%s), %s priority\n", family,
+                graphics_family ? "graphics" : "compute-only", low_priority ? "low" : "default");
     }
     c->family = family;
     if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
