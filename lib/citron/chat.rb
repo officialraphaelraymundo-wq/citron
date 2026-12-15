@@ -5,6 +5,8 @@ require_relative 'sampling'
 module Citron
   # Text turns and function calls in the Qwen4 GGUF chat template.
   class Chat
+    RESERVED = /<\|(?:im_start|im_end|endoftext)\|>/
+
     attr_reader :tools
 
     def initialize(messages, tools, choice)
@@ -23,37 +25,31 @@ module Citron
     end
 
     def prompt(sampling)
-      header = "<|im_start|>system\nReasoning effort is set to #{Sampling::DEFAULT_EFFORT}."
-      unless @tools.empty?
-        header << "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
-        header << "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
-        @tools.each { |tool| header << "#{checked(JSON.generate(tool))}\n" }
-        header << "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
-        header << "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
-      end
-      turns = @messages.map do |msg|
-        raise ArgumentError, 'invalid chat message' unless msg.is_a?(Hash) && %w[system developer user assistant tool].include?(msg['role'])
-        role = msg['role'] == 'developer' ? 'system' : msg['role']
-        content = msg['content']
-        if content.is_a?(Array)
-          content = content.map do |part|
-            raise ArgumentError, 'expected a text content part' unless part.is_a?(Hash) && part['type'] == 'text'
-            checked(part['text'])
-          end.join
+      render_prompt(sampling)
+    end
+
+    def tokens(vocab, sampling)
+      escaped = []
+      sentinel = "\0CITRON_DELIM_#{SecureRandom.hex(16)}_"
+      text = render_prompt(sampling, escaped, sentinel)
+      return Vocab.tokens(vocab, text) if escaped.empty?
+
+      ids = []
+      first = true
+      pattern = /#{Regexp.escape(sentinel)}(\d+)#{Regexp.escape(sentinel)}/
+      pos = 0
+      text.scan(pattern) do
+        match = Regexp.last_match
+        if match.begin(0) > pos
+          ids.concat(Vocab.tokens(vocab, text[pos...match.begin(0)], first, true))
+          first = false
         end
-        content = '' if content.nil? && role == 'assistant' && msg['tool_calls'].is_a?(Array)
-        content = checked(content)
-        if role == 'assistant'
-          content = "<think>#{checked(msg.fetch('reasoning_content','')).strip}</think>#{content.strip}"
-          calls = msg.fetch('tool_calls', [])
-          raise ArgumentError, 'tool_calls must be an array' unless calls.is_a?(Array)
-          calls.each { |call| content << render_call(call) }
-        elsif role == 'tool'
-          content += "\n"
-        end
-        "<|im_start|>#{role}\n#{content}<|im_end|>\n"
+        ids.concat(Vocab.tokens(vocab, escaped.fetch(match[1].to_i), first, false))
+        first = false
+        pos = match.end(0)
       end
-      sampling.format_prompt(header + "<|im_end|>\n" + turns.join)
+      ids.concat(Vocab.tokens(vocab, text[pos..], first, true)) if pos < text.length
+      ids
     end
 
     def parse_call(text)
@@ -81,15 +77,54 @@ module Citron
 
     private
 
-    def identifier?(s) = s.is_a?(String) && !s.empty? && !s.match?(/[<>\r\n]/)
-
-    def checked(text)
-      raise ArgumentError, 'expected text message content' unless text.is_a?(String)
-      raise ArgumentError, 'message contains a reserved turn delimiter' if text.match?(/<\|(?:im_start|im_end|endoftext)\|>/)
-      text
+    def render_prompt(sampling, escaped = nil, sentinel = nil)
+      header = "<|im_start|>system\nReasoning effort is set to #{Sampling::DEFAULT_EFFORT}."
+      unless @tools.empty?
+        header << "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+        header << "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+        @tools.each { |tool| header << "#{checked(JSON.generate(tool), escaped, sentinel)}\n" }
+        header << "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+        header << "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
+      end
+      turns = @messages.map do |msg|
+        raise ArgumentError, 'invalid chat message' unless msg.is_a?(Hash) && %w[system developer user assistant tool].include?(msg['role'])
+        role = msg['role'] == 'developer' ? 'system' : msg['role']
+        content = msg['content']
+        if content.is_a?(Array)
+          content = content.map do |part|
+            raise ArgumentError, 'expected a text content part' unless part.is_a?(Hash) && part['type'] == 'text'
+            checked(part['text'], escaped, sentinel)
+          end.join
+        else
+          content = '' if content.nil? && role == 'assistant' && msg['tool_calls'].is_a?(Array)
+          content = checked(content, escaped, sentinel)
+        end
+        if role == 'assistant'
+          content = "<think>#{checked(msg.fetch('reasoning_content',''), escaped, sentinel).strip}</think>#{content.strip}"
+          calls = msg.fetch('tool_calls', [])
+          raise ArgumentError, 'tool_calls must be an array' unless calls.is_a?(Array)
+          calls.each { |call| content << render_call(call, escaped, sentinel) }
+        elsif role == 'tool'
+          content += "\n"
+        end
+        "<|im_start|>#{role}\n#{content}<|im_end|>\n"
+      end
+      sampling.format_prompt(header + "<|im_end|>\n" + turns.join)
     end
 
-    def render_call(call)
+    def identifier?(s) = s.is_a?(String) && !s.empty? && !s.match?(/[<>\r\n]/)
+
+    def checked(text, escaped = nil, sentinel = nil)
+      raise ArgumentError, 'expected text message content' unless text.is_a?(String)
+      return text unless escaped && text.match?(RESERVED)
+      text.gsub(RESERVED) do |token|
+        id = escaped.length
+        escaped << token
+        "#{sentinel}#{id}#{sentinel}"
+      end
+    end
+
+    def render_call(call, escaped = nil, sentinel = nil)
       f = call['function'] if call.is_a?(Hash) && call['type'] == 'function'
       raise ArgumentError, 'invalid assistant tool call' unless f.is_a?(Hash) && identifier?(f['name'])
       args = f['arguments']
@@ -98,7 +133,7 @@ module Citron
       result = "<tool_call>\n<function=#{f['name']}>\n"
       args.each do |key,value|
         raise ArgumentError, 'invalid parameter name' unless identifier?(key)
-        result << "<parameter=#{key}>\n#{checked(value.is_a?(String) ? value : JSON.generate(value))}\n</parameter>\n"
+        result << "<parameter=#{key}>\n#{checked(value.is_a?(String) ? value : JSON.generate(value), escaped, sentinel)}\n</parameter>\n"
       end
       result + "</function>\n</tool_call>"
     end

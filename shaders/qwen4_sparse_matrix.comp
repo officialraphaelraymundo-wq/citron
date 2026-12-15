@@ -47,19 +47,31 @@ void main() {
     for(uint start=begin;start<=end;start+=16) {
         uint valid=min(16,last-start+1),cell=min(col,valid-1);
         uint pool=w[p.selected+token*p.selection_stride+(start+cell)/4];
-        uint at=((pool*4+cell%4)*p.kvheads+kv)*Q8_HEAD_WORDS;
-        uint off=at+wave*16;
-        vec2 ks=unpackHalf2x16(private_words[p.k+at+64+wave]);
-        vec2 vs=unpackHalf2x16(private_words[p.v+at+64+wave]);
-        for(uint i=0;i<8;i++) codes[wave][col][(lane/16)*8+i]=private_words[p.v+off+(lane/16)*8+i];
+        uint cached=(pool*4+cell%4)*p.kvheads+kv;
+        uint key=p.k+cached*K_HEAD_WORDS,value=p.v+cached*V_HEAD_WORDS;
+        vec2 ks=unpackHalf2x16(private_words[key+K_SCALE_OFFSET+wave]);
+        vec2 vs=unpackHalf2x16(private_words[value+V_SCALE_OFFSET+wave]);
+#ifdef KV_V4
+        for(uint i=0;i<4;i++) codes[wave][col][(lane/16)*4+i]=private_words[value+wave*8+(lane/16)*4+i];
+#else
+        for(uint i=0;i<8;i++) codes[wave][col][(lane/16)*8+i]=private_words[value+wave*16+(lane/16)*8+i];
+#endif
         ACC s=ACC(0.0);
         float first_dot[8];
         [[unroll]] for(uint k=0;k<4;k++) {
             MAT(gl_MatrixUseB) b;
+#ifdef KV_K4
+            // Eight channels per word: element e is channel wave*64+k*16+k_base+e.
+            [[unroll]] for(uint j=0;j<b.length()/8;j++) {
+                uint bits=private_words[key+wave*8+k*2+k_base/8+j];
+                [[unroll]] for(uint i=0;i<8;i++) b[8*j+i]=float16_t(q4_code(bits,i));
+            }
+#else
             [[unroll]] for(uint j=0;j<b.length()/4;j++) {
-                int bits=int(private_words[p.k+off+k*4+k_base/4+j]);
+                int bits=int(private_words[key+wave*16+k*4+k_base/4+j]);
                 [[unroll]] for(uint i=0;i<4;i++) b[4*j+i]=float16_t(bitfieldExtract(bits,int(i*8),8));
             }
+#endif
             // Scales vary by cache row and by 32-channel block.
             if(k%2==0) s=ACC(0.0);
             s=coopMatMulAdd(q[k],b,s);
@@ -91,7 +103,8 @@ void main() {
         barrier();
         [[unroll]] for(uint group=0;group<2;group++) {
             MAT(gl_MatrixUseA) a;
-            float peak_scale=subgroupClusteredMax(vs[group],16);
+            // Q4 scales carry the sign of each block's extreme value.
+            float peak_scale=subgroupClusteredMax(abs(vs[group]),16);
             int exponent;
             frexp(peak_scale,exponent);
             float up=ldexp(1.0,12-exponent);
@@ -107,7 +120,11 @@ void main() {
             [[unroll]] for(uint j=0;j<2;j++) {
                 MAT(gl_MatrixUseB) b;
                 [[unroll]] for(uint i=0;i<b.length();i++)
+#ifdef KV_V4
+                    b[i]=float16_t(q4_code(codes[wave][k_base+i][group*4+j*2+col/8],col%8));
+#else
                     b[i]=float16_t(bitfieldExtract(int(codes[wave][k_base+i][group*8+j*4+col/4]),int(col%4)*8,8));
+#endif
                 uint tile=group*2+j;
                 ACC prod=ACC(0.0);
                 prod=coopMatMulAdd(a,b,prod);

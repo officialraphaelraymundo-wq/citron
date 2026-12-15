@@ -1,7 +1,7 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
-// Gather Q8 values for four heads and accumulate every fourth tile in order.
+// Gather Q8 or Q4 values for four heads and accumulate every fourth tile in order.
 layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params {
@@ -38,7 +38,7 @@ void main() {
         factors[i]=f;
         if(i%4==0 && tile*16+i%16<=last) {
             uint picked=w[p.selected+token*p.selection_stride+tile*4+(i%16)/4];
-            pools[i/4]=p.cache+(picked*4*p.kvheads+head/p.repeat_heads)*Q8_HEAD_WORDS;
+            pools[i/4]=p.cache+(picked*4*p.kvheads+head/p.repeat_heads)*V_HEAD_WORDS;
         }
     }
     barrier();
@@ -50,11 +50,11 @@ void main() {
         for(;j+4<=valid;j+=4) {
             uint addr=pools[t*4+j/4];
             [[unroll]] for(uint i=0;i<4;i++)
-                acc+=factors[t*16+j+i]*cache_value(addr+i*p.kvheads*Q8_HEAD_WORDS,lane);
+                acc+=factors[t*16+j+i]*v_value(addr+i*p.kvheads*V_HEAD_WORDS,lane);
         }
         for(;j<valid;j++) {
-            uint addr=pools[t*4+j/4]+(j%4)*p.kvheads*Q8_HEAD_WORDS;
-            acc+=factors[t*16+j]*cache_value(addr,lane);
+            uint addr=pools[t*4+j/4]+(j%4)*p.kvheads*V_HEAD_WORDS;
+            acc+=factors[t*16+j]*v_value(addr,lane);
         }
         sum+=correction[t]*acc;
         if(lane==0) denom+=correction[t]*totals[t];

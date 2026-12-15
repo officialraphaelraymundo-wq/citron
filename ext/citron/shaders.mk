@@ -284,3 +284,35 @@ build/qwen4_small_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_h
 all: build/qwen4_loop.spv
 build/qwen4_loop.spv: shaders/qwen4_loop.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
+
+# Quantized K/V cache variants for --kv-cache-k/--kv-cache-v q4. Each format
+# rebuilds every shader that reads the cache: k8v4 (Q8 keys, Q4 values) and
+# k4v4 (Q4 keys and values). The cache writer takes the format at run time.
+KV_FORMATS = k8v4 k4v4
+KV_FLAGS_k8v4 = -DKV_V4
+KV_FLAGS_k4v4 = -DKV_K4 -DKV_V4
+KV_SHADERS = qwen4_attention qwen4_attention_prompt qwen4_attention_prompt_strided qwen4_sparse_tiles \
+    qwen4_sparse_qk qwen4_sparse_value qwen4_sparse_matrix qwen4_sparse_gated
+KV_VARIANTS = $(foreach f,$(KV_FORMATS),$(addsuffix _$(f),$(KV_SHADERS)))
+all: $(addprefix build/,$(addsuffix .spv,$(KV_VARIANTS))) $(addprefix build/workspace/,$(addsuffix .spv,$(KV_VARIANTS)))
+
+KV_SOURCES = shaders/qwen4_kv.glsl shaders/private_words.glsl
+define kv_rules
+build/qwen4_attention_$(1).spv: shaders/attention_tile.comp shaders/token_dispatch.glsl $(KV_SOURCES) | build
+	glslc --target-env=vulkan1.3 -DQWEN4_SPARSE $(KV_FLAGS_$(1)) -O $$< -o $$@
+build/qwen4_attention_prompt_$(1).spv: shaders/attention_tile.comp shaders/token_dispatch.glsl $(KV_SOURCES) | build
+	glslc --target-env=vulkan1.3 -DQWEN4_SPARSE -DPROMPT $(KV_FLAGS_$(1)) -O $$< -o $$@
+build/qwen4_attention_prompt_strided_$(1).spv: shaders/attention_tile.comp shaders/token_dispatch.glsl $(KV_SOURCES) | build
+	glslc --target-env=vulkan1.3 -DQWEN4_SPARSE -DPROMPT -DSTRIDED $(KV_FLAGS_$(1)) -O $$< -o $$@
+build/qwen4_sparse_tiles_$(1).spv: shaders/qwen4_sparse_tiles.comp $(KV_SOURCES) | build
+	glslc --target-env=vulkan1.3 $(KV_FLAGS_$(1)) -O $$< -o $$@
+build/qwen4_sparse_qk_$(1).spv: shaders/qwen4_sparse_qk.comp $(KV_SOURCES) | build
+	glslc --target-env=vulkan1.3 $(KV_FLAGS_$(1)) -O $$< -o $$@
+build/qwen4_sparse_value_$(1).spv: shaders/qwen4_sparse_value.comp $(KV_SOURCES) | build
+	glslc --target-env=vulkan1.3 $(KV_FLAGS_$(1)) -O $$< -o $$@
+build/qwen4_sparse_matrix_$(1).spv: shaders/qwen4_sparse_matrix.comp $(KV_SOURCES) | build
+	glslc --target-env=vulkan1.3 $(KV_FLAGS_$(1)) -O $$< -o $$@
+build/qwen4_sparse_gated_$(1).spv: shaders/qwen4_sparse_matrix.comp $(KV_SOURCES) | build
+	glslc --target-env=vulkan1.3 -DFUSE_GATE $(KV_FLAGS_$(1)) -O $$< -o $$@
+endef
+$(foreach f,$(KV_FORMATS),$(eval $(call kv_rules,$(f))))

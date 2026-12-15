@@ -300,12 +300,35 @@ void segment_experts() {
     }
 }
 #include "qwen4_kv.glsl"
+// Q4 cache rows (p.e != 0). As in GGML's Q4_0, each 32-channel block's
+// signed extreme maps to code 0, and quantization uses the stored FP16 scale.
+void cache_write_pair_q4(uint source,uint pair) {
+    uint head=p.b+(w[p.c]*(p.d/8)+row/4)*Q4_HEAD_WORDS;
+    scratch[lane]=readf(source+lane);
+    barrier();
+    for(uint s=16;s>0;s/=2) {
+        if(lane%32<s && abs(scratch[lane+s])>abs(scratch[lane])) scratch[lane]=scratch[lane+s];
+        barrier();
+    }
+    vec2 scales=unpackHalf2x16(packHalf2x16(vec2(scratch[0],scratch[32])/-8.0));
+    if(lane==0) w[head+Q4_SCALE_OFFSET+pair]=packHalf2x16(scales);
+    if(lane<8) {
+        float scale=scales[lane/4];
+        uint bits=0;
+        for(uint i=0;i<8;i++) {
+            int code=scale==0 ? 8 : clamp(int(roundEven(readf(source+lane*8+i)/scale))+8,0,15);
+            bits|=uint(code)<<(4*i);
+        }
+        w[head+pair*8+lane]=bits;
+    }
+}
 // One workgroup quantizes both blocks of a pair, so each scale word has one writer.
 void cache_write_pair() {
 #ifdef PROMPT
     if(token>0 && w[p.c]==w[p.c-1]) return;
 #endif
     uint source=p.a+row*64, pair=row%4;
+    if(p.e!=0) { cache_write_pair_q4(source,pair); return; }
     uint head=p.b+(w[p.c]*(p.d/8)+row/4)*Q8_HEAD_WORDS;
     scratch[lane]=abs(readf(source+lane));
     barrier();

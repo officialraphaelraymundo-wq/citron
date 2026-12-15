@@ -1,4 +1,7 @@
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <omp.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -19,9 +22,72 @@ void citron_bf16_planes(const ggml_bf16_t *src, ggml_fp16_t *dest, size_t count)
 }
 
 // File-backed embedding rows share the OS page cache with the model loader.
+// Rows are hashed n-grams or token IDs, so a fault never benefits from the
+// kernel reading the neighbouring 128 KiB: only fetch the faulting page.
 void *citron_map_weights(int fd, size_t bytes) {
     void *base = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
-    return base == MAP_FAILED ? NULL : base;
+    if (base == MAP_FAILED) return NULL;
+    madvise(base, bytes, MADV_RANDOM);
+    return base;
+}
+
+struct citron_prefetch {
+    pthread_t thread;
+    atomic_int stop;
+    const uint8_t *table;
+    size_t stride;
+    uint32_t *ids;
+    size_t count;
+};
+
+// Queue a read for each row's pages in prompt order. madvise returns once the
+// read is queued, so the gathers of later prefill batches find their rows in
+// the page cache while the GPU still works on earlier batches.
+static void *prefetch_rows(void *arg) {
+    struct citron_prefetch *p = arg;
+    size_t page_size = (size_t)getpagesize();
+    uintptr_t previous = UINTPTR_MAX;
+    for (size_t i = 0; i < p->count && !atomic_load_explicit(&p->stop, memory_order_relaxed); ++i) {
+        uintptr_t row = (uintptr_t)(p->table + (size_t)p->ids[i] * p->stride);
+        uintptr_t page = row - row % page_size;
+        if (page == previous) continue;
+        madvise((void *)page, row - page + p->stride, MADV_WILLNEED);
+        previous = page;
+    }
+    return NULL;
+}
+
+struct citron_prefetch *citron_prefetch_start(const uint8_t *table, int type, int cols, uint32_t rows,
+                                              const uint32_t *ids, size_t count) {
+    for (size_t i = 0; i < count; ++i) if (ids[i] >= rows) return NULL;
+    struct citron_prefetch *p = calloc(1, sizeof *p);
+    if (!p) return NULL;
+    p->ids = malloc(count * sizeof *ids);
+    if (!p->ids) {
+        free(p);
+        return NULL;
+    }
+    memcpy(p->ids, ids, count * sizeof *ids);
+    p->table = table;
+    p->stride = ggml_row_size(type, cols);
+    p->count = count;
+    atomic_init(&p->stop, 0);
+    if (pthread_create(&p->thread, NULL, prefetch_rows, p)) {
+        free(p->ids);
+        free(p);
+        return NULL;
+    }
+    return p;
+}
+
+// Stop queueing further reads and release the request. Reads already queued
+// complete into the page cache.
+void citron_prefetch_finish(struct citron_prefetch *p) {
+    if (!p) return;
+    atomic_store(&p->stop, 1);
+    pthread_join(p->thread, NULL);
+    free(p->ids);
+    free(p);
 }
 void citron_unmap_weights(void *base, size_t bytes) { munmap(base, bytes); }
 

@@ -6,16 +6,23 @@ module Citron
   class PromptCache
     SPACING = 8192
     MAX_CHECKPOINTS = 32
+    # Default top-k. A head that keeps this many sorted candidates also serves
+    # greedy requests, so switching between them keeps the resident weights.
+    CANDIDATES = 20
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     attr_reader :cached_tokens
 
-    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192)
+    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
+                   prefill_batch: nil, kv_cache: nil)
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
       @parked = []
       @checkpoints = {}
       @model, @vocab, @capacity, @draft, @gpu_index = model, vocab, capacity, draft, gpu_index
+      @prefill_batch = prefill_batch
+      @kv_cache = kv_cache && Qwen4.kv_cache_format(**kv_cache)
+      raise ArgumentError, 'a quantized K/V cache is not supported with DFlash2' if draft && @kv_cache && @kv_cache != Qwen4.kv_cache_format
     end
 
     def close
@@ -25,11 +32,21 @@ module Citron
 
     private def release_graph
       @lifetime&.close
-      @lifetime = @configuration = @target = @drafter = nil
+      @lifetime = @configuration = @candidates = @target = @drafter = nil
       @checkpoints = {}
     end
 
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
+    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &consumer)
+      # The consumer runs between complete steps. When it fails, for example
+      # because the client closed its connection, the resident sequence still
+      # matches its token history and the next request can continue from it.
+      consumer_error = nil
+      emit = lambda do |id|
+        consumer.call(id)
+      rescue StandardError => e
+        consumer_error = e
+        raise
+      end
       sampling = sampling.for_generation(@vocab, ids)
       bind(sampling,ids.size-1)
       boundary = ids.size - 1
@@ -46,6 +63,7 @@ module Citron
       fresh = ids.size - @cached_tokens - (limit.zero? ? 1 : 0)
       timings&.start_prompt(fresh, @cached_tokens)
       @drafter&.flush_injection
+      @target.prefetch(ids[@target.position...boundary])
       while @target.position < boundary
         pos = @target.position
         stop = [boundary, (pos / SPACING + 1) * SPACING].min
@@ -81,14 +99,16 @@ module Citron
       else
         limit.times do |i|
           break if Vocab.eog?(@vocab,token)
-          yield token
+          emit.call(token)
           sampling = sampling.after_token(token)
           token = sampling.sample(@target.step(token),rng) if i+1 < limit
         end
       end
-    rescue StandardError
+    rescue StandardError => e
       # A failed dispatch may already have changed part of the device state.
-      release_graph
+      # Rebuilding reloads every weight, so keep the graph when only the
+      # consumer failed between ordinary decode steps.
+      release_graph unless e.equal?(consumer_error) && !@drafter
       raise
     end
 
@@ -96,21 +116,33 @@ module Citron
 
     def bind(sampling,prompt_tokens)
       # Record the long-prompt schedules once; the same graphs accept short tails.
-      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
-      candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
-      key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
-      return if key == @configuration
+      batch = @prefill_batch || Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
+      needed = sampling.greedy_throughout? ? 1 : sampling.top_k
+      if @draft
+        candidates = needed
+        key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
+        return if key == @configuration
+      else
+        # Sampling reads the first top-k of the sorted candidates, so a wider
+        # head serves greedy and smaller top-k requests without a rebuild.
+        key = [batch,sampling.presence_penalty,sampling.repetition_penalty]
+        return if key == @configuration && needed <= @candidates
+        candidates = [needed, CANDIDATES, key == @configuration ? @candidates : 0].max
+      end
       park(@session_limit) if @target
       release_graph
       @lifetime = Compute::Lifetime.new
       draft = DraftGraph.new(@draft,8,target:@model) if @draft
+      # Server prompts have every length. Without a draft model the completion
+      # graph records a ladder of tail widths instead of widths for one prompt.
       Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
-                         lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
+                         lifetime:@lifetime,prompt_tokens:draft ? prompt_tokens : :any,kv_cache:@kv_cache) do |target|
         @target = target
         draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
       end
       @configuration = key
+      @candidates = candidates
     end
 
     def reusable(tokens, checkpoints, ids, boundary)

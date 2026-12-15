@@ -81,6 +81,7 @@ module Citron
     # Record a full-size matrix schedule for the aligned part of a known
     # remainder. The final short schedule consumes real tokens only.
     def self.tail_modes(batch, tokens=nil)
+      tokens = nil unless tokens.is_a?(Integer)
       bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
       short = tokens ? tokens%batch%32 : 0
       [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
@@ -252,6 +253,18 @@ module Citron
   end
 
   class Qwen4CompletionGraph < Qwen4PromptGraph
+    # A server records its schedules once for prompts of every length
+    # (prompt_tokens: :any). The prefill loop takes the widest schedule that
+    # fits, so a ladder covers any remainder with a few batches instead of
+    # many 32-token batches and single decode steps. Slots 2-12 hold
+    # verification schedules only in Qwen4VerifierGraph.
+    SERVING_TAILS = [2048,1024,512,256,128,64,32,16,8,4,2].freeze
+
+    def self.tail_modes(batch, tokens=nil)
+      return super unless tokens == :any
+      SERVING_TAILS.select { |width| width < batch }.each_with_index.map { |width,i| [width,i+2] }
+    end
+
     private
 
     def pinned_temporaries

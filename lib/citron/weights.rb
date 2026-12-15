@@ -88,7 +88,20 @@ module Citron
         data
       end
 
+      # Queue the reads for these rows on a background thread. Later gathers of
+      # the same rows then find them in the page cache.
+      def prefetch_packed(ids)
+        finish_prefetch
+        @prefetch = Weights.prefetch_rows(@data,@type,@cols,@rows,ids,ids.bytesize/4) unless ids.empty?
+      end
+
+      def finish_prefetch
+        Weights.prefetch_finish(@prefetch) if @prefetch
+        @prefetch = nil
+      end
+
       def close
+        finish_prefetch
         Weights.unmap_weights(@mapping) if @mapping
         @mapping = nil
       end

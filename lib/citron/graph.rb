@@ -101,7 +101,7 @@ module Citron
             code = binaries[k] ||= File.binread(shader_path(k))
             status = if formats
                        Compute.public_send(variant_loader(k),ctx,code,code.bytesize,2,formats.pack('L2'))
-                     elsif %w[prompt_attention qwen4_delta_wave qwen4_scores_matrix qwen4_small_wmma qwen4_hc_wmma qwen4_dense_wmma qwen4_sparse_matrix qwen4_sparse_gated qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
+                     elsif %w[prompt_attention qwen4_delta_wave qwen4_scores_matrix qwen4_small_wmma qwen4_hc_wmma qwen4_dense_wmma qwen4_sparse_matrix qwen4_sparse_gated qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k.delete_suffix(kv_suffix.to_s))
                        Compute.add_matrix_kernel(ctx, code, code.bytesize, 0)
                      else
                        Compute.add_kernel(ctx, code, code.bytesize)
@@ -256,6 +256,8 @@ module Citron
     def projection_format(tensor) = tile_formats.fetch(tensor.type, [1]).first
     def extra_transfer_ranges = []
     def attention_shader = 'attention_tile'
+    # Shader name suffix of a quantized K/V cache format (Qwen4 only).
+    def kv_suffix = nil
     def attention_selection(_x) = [0, @position, @capacity]
 
     def bits(x) = [x].pack('e').unpack1('L<')
@@ -352,7 +354,7 @@ module Citron
       y
     end
 
-    def write_attention_cache(vec,blocks,_dim)
+    def write_attention_cache(vec,blocks,_dim,_kind=nil)
       cache = reserve(@capacity * blocks * 9)
       @kv_layout << [cache,blocks*9,1]
       record(0, blocks, 6, vec, cache, @position, blocks)
@@ -372,7 +374,7 @@ module Citron
         y
       end
       blocks = kvheads * dim / 32
-      kc, vc = [krot,v].map { |vec| write_attention_cache(vec,blocks,dim) }
+      kc, vc = [[krot,:k],[v,:v]].map { |vec,kind| write_attention_cache(vec,blocks,dim,kind) }
       selected, selected_pos, visible = attention_selection(x)
       out = alloc(dim * heads)
       tiles = (visible + 15) / 16

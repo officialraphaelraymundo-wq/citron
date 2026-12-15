@@ -1,6 +1,6 @@
 # Citron on AMD RDNA4 (RX 9070 XT / 16 GB VRAM)
 
-This fork runs [Citron](https://github.com/kazuho/citron) cleanly on **AMD RDNA4 (`gfx12` / RX 9070 XT) 16 GB GPUs** at **64K–128K context** and **150–169 tokens/s**, alongside a live Linux desktop. It fixes two RDNA4 shader bugs and adds a host-memory staging option so 16 GB cards do not overflow Video RAM (VRAM) during model load.
+This fork runs [Citron](https://github.com/kazuho/citron) cleanly on **AMD RDNA4 (`gfx12` / RX 9070 XT) 16 GB GPUs** at **64K–256K context** and **150–169 tokens/s**, alongside a live Linux desktop. It fixes two RDNA4 shader bugs and adds a host-memory staging option so 16 GB cards do not overflow Video RAM (VRAM) during model load.
 
 ## Tested System
 
@@ -38,6 +38,34 @@ CITRON_HOST_STAGING=1 bin/citron --listen 127.0.0.1:8084 --context-size 65536 --
 
 - **`bin/citron-bench --vram`** now detects the largest AMD (`0x1002`) Direct Rendering Manager (DRM) VRAM counter instead of hardcoding the RX 7900 XTX device ID.
 - **Diagnostic scripts** now accept `GFX11` and `GFX12` Vulkan device names.
+
+### 4. Faster Agentic Turns with `--listen`
+
+Coding agents send one long prompt, then many short turns that each add a tool result or a reply. These changes target that pattern:
+
+- **Prefill widths for every prompt length (`lib/citron/qwen4_prompt_graph.rb`):** The server graph recorded its short-tail widths for the length of the *first* prompt. Later turns fell back to 32-token batches and single-token steps. The serving graph now records a ladder of widths below the batch width (`1024, 512, …, 4, 2`), so any prompt length needs at most one batch of each width.
+- **N-gram row prefetch (`src/weights.c`):** Each prompt token reads 16 random rows from the 21.8 GB n-gram table in shard 2. The table is now mapped with `MADV_RANDOM`, so a page fault reads 4 KiB instead of 128 KiB. A background thread also queues the reads (`MADV_WILLNEED`) for the whole prompt before prefill starts.
+- **No rebuild after a client disconnect (`lib/citron/prompt_cache.rb`):** When a client closed a stream (for example, an interrupted agent turn), the server dropped the resident graph. The next request then rebuilt it (~35 s) and lost the prompt cache. The server now keeps the graph and the token history.
+- **One sampling head for greedy and `top_k` ≤ 20:** The graph keeps 20 sorted candidates, so switching between greedy (`temperature: 0`) and `top_k` ≤ 20 requests reuses the graph. A change to `presence_penalty` or `repetition_penalty` still rebuilds it.
+- **`--prefill-batch` with `--listen` (`bin/citron`):** At 64K, `--prefill-batch 2048` uses ~260 MiB less VRAM than the automatic 4096. With a desktop running, that headroom builds the graph in 7–12 s instead of ~35 s and decodes ~2% faster.
+
+### 5. 256K Context on 16 GB: 4-Bit K/V Cache (`--kv-cache-k`, `--kv-cache-v`)
+
+The model is trained for 1M tokens, so VRAM sets the context limit. Measured with the amdgpu per-process counters (`/proc/PID/fdinfo`), Citron's VRAM has four parts:
+
+| Part | Size | Grows with context |
+|---|---:|---|
+| Weights in VRAM (routed experts ~12 GiB, output head 398 MiB `Q6_K`) | 13.06 GiB | No |
+| Prefill workspace | 137 MiB at `--prefill-batch 1024`, 270 MiB at `2048` | No |
+| K/V cache of the 10 sparse-attention layers | 11.25 KiB per token with Q8 keys and values | **Yes** |
+| Driver allocations (command buffers, pipelines) | ~26 MiB | No |
+
+The token embeddings and the n-gram table stay in system RAM, and the multi-token-prediction layer is not loaded without a drafter. Per token and layer, the cache holds 544 bytes of Q8 keys, 544 bytes of Q8 values and 64 bytes of FP16 indexer keys.
+
+- **`--kv-cache-v q4`** stores values as 4-bit codes, like GGML's `Q4_0`: one FP16 scale per 32 channels, and the block's signed extreme maps to code 0. The cache then takes 8.75 KiB per token.
+- **`--kv-cache-k q4 --kv-cache-v q4`** also stores keys as 4-bit codes: 6.25 KiB per token. Q4 keys require Q4 values.
+- **Q8 stays the default**, and its results are bit-identical to before this change. Each shader that reads the cache has one build per format (`*_k8v4` and `*_k4v4` in `ext/citron/shaders.mk`). The cache writer takes the format at run time. DFlash2 does not support a 4-bit cache.
+- **Startup VRAM check (`lib/citron/vram.rb`):** When the graph does not fit in the VRAM that other programs leave free, Citron logs `citron: warning: the model needs N MiB of VRAM, but other programs leave M MiB free`. In that state, decode fell from ~150 to ~25 tokens/s in our tests, and Citron reported no other error. The driver probably moved the 407 MiB output-head buffer to system RAM, because the board counter came up short by about that size and decode ran at PCIe speed.
 
 ---
 
@@ -124,6 +152,57 @@ All runs below used a live KDE desktop (`~800–960 MiB` baseline VRAM).
 | `131,072` | auto (`32`) | `15.308 GiB` | `13.2 tok/s` | `13.2 tok/s` *(arena + desktop > 16 GB)* |
 | `131,072` | `512` | `14.925 GiB` | `13.4 tok/s` | **`156.0 tok/s`** |
 
+### Agentic Turns at 64K (`--listen` Prompt Cache)
+
+Heretic-v3 `GSQ-RCO-IQ3_XXS` with a Q8_0 shard 2, `CITRON_HOST_STAGING=1`, and a desktop using `~1,400 MiB` VRAM. A ~20K-token first prompt is followed by turns that each append new text and 64 generated tokens. "Cold" means shard 2 was evicted from the page cache first (as after a reboot).
+
+| Measurement | Before (auto batch `4,096`) | After (`4,096`) | After (`--prefill-batch 2048`) |
+|---|---:|---:|---:|
+| Graph build | `35.8 s` | `35.0 s` | **`11.8 s`** |
+| 20K first prompt, cold | `17.75 s` | `5.82 s` | **`5.80 s`** |
+| 20K first prompt, warm | **`4.90 s`** | `4.97 s` | `5.35 s` |
+| +9-token turn | `160 ms` | `87 ms` | **`78 ms`** |
+| +120-token turn | `274 ms` | `106 ms` | **`102 ms`** |
+| +400-token turn | `509 ms` | `257 ms` | **`245 ms`** |
+| +1,000-token turn | `1,148 ms` | `451 ms` | **`450 ms`** |
+| +2,500-token turn | `2,674 ms` | **`748 ms`** | `802 ms` |
+| +2,500-token turn, cold | `7,453 ms` | **`1,021 ms`** | `1,065 ms` |
+| +6,000-token turn | `3,055 ms` | **`1,653 ms`** | `1,736 ms` |
+| Decode (mean of warm turns) | `157.7 tok/s` | `154.9 tok/s` | **`158.2 tok/s`** |
+| Peak VRAM (of `16,304 MiB`) | — | `16,122 MiB` | **`15,720 MiB`** |
+
+A ladder prefill of 4,095 tokens matches single-token steps as closely as the previous tail widths did: the same top token, a relative L2 error of `0.014–0.021` on the top-20 logits (previous widths: `0.014–0.015`), and 16 identical greedy tokens afterwards.
+
+### Context Limits on 16 GB (`--prefill-batch 1024`)
+
+The largest context for each K/V cache format that leaves at least 1 GiB of the RX 9070 XT's `16,304 MiB` for the desktop. The Citron figures are the process's own VRAM after the graph build:
+
+| K/V cache | Cache per token | Largest context | Citron VRAM | Left for the desktop |
+|---|---:|---:|---:|---:|
+| Q8 (default) | 11.25 KiB | 144K (`147,456`) | `15,228 MiB` | `1,076 MiB` |
+| Q8 keys, Q4 values | 8.75 KiB | 184K (`188,416`) | `15,218 MiB` | `1,086 MiB` |
+| **Q4 keys and values** | **6.25 KiB** | **256K (`262,144`)** | **`15,209 MiB`** | **`1,095 MiB`** |
+
+With a 1.2 GB desktop (a browser, a chat app and Steam), use 128K with Q8 (`15,047 MiB`) or 224K with Q4 keys and values (`15,008 MiB`).
+
+**Quality.** We prefilled a 126K-token prompt of source code at 128K context, then fed the next 512 tokens one at a time. The table compares each run's top-20 candidates with the Q8 run:
+
+| K/V cache | Same top token as Q8 | Mean relative L2 of top-20 logits | Change in loss |
+|---|---:|---:|---:|
+| Q8, different prefill batch boundaries (noise floor) | 99.0% | 0.024 | — |
+| Q8 keys, Q4 values | 99.2% | 0.031 | +0.001 nats |
+| Q4 keys and values | 97.3% | 0.033 | +0.004 nats (~0.4% perplexity) |
+
+**Long-context retrieval and speed.** Five codes were hidden at 4–96% depth in real source code, with greedy decoding and reasoning off:
+
+| Context | K/V cache | Prompt tokens | Prefill | Decode at full context | Codes found |
+|---:|---|---:|---:|---:|---|
+| 128K | Q8 | 130,633 | 90.5 s (n-gram rows read from disk) | 144.8 tok/s | 5/5 in order |
+| 184K | Q8 keys, Q4 values | 187,977 | 52.8 s | — | 5/5 in order |
+| 256K | Q4 keys and values | 261,705 | 76.5 s | 153.7 tok/s (255K tokens cached) | 5/5 in order |
+
+Decode with Q4 keys and values is ~3% slower than with Q8 at 128K (154.7 vs 159.3 tok/s).
+
 ---
 
 ## On-Demand `systemd` Setup (Zero Idle VRAM)
@@ -169,12 +248,19 @@ Type=simple
 WorkingDirectory=%h/src/citron-rx9070xt
 Environment=CITRON_HOST_STAGING=1
 Environment=CITRON_PORT=8084
-Environment=CITRON_CONTEXT=65536
+Environment=CITRON_CONTEXT=229376
+Environment=CITRON_PREFILL_BATCH=1024
+Environment=CITRON_KV_CACHE_K=q4
+Environment=CITRON_KV_CACHE_V=q4
 Environment=CITRON_MODEL=%h/models/citron/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-ExecStart=/usr/bin/ruby %h/src/citron-rx9070xt/bin/citron --listen 127.0.0.1:${CITRON_PORT} --context-size ${CITRON_CONTEXT} --model ${CITRON_MODEL}
+ExecStart=/usr/bin/ruby %h/src/citron-rx9070xt/bin/citron --listen 127.0.0.1:${CITRON_PORT} --context-size ${CITRON_CONTEXT} --prefill-batch ${CITRON_PREFILL_BATCH} --kv-cache-k ${CITRON_KV_CACHE_K} --kv-cache-v ${CITRON_KV_CACHE_V} --model ${CITRON_MODEL}
 ExecStartPost=/bin/bash -c 'for i in $(seq 1 120); do curl -sf --noproxy 127.0.0.1 "http://127.0.0.1:${CITRON_PORT}/health" >/dev/null && exit 0; sleep 1; done; exit 1'
 TimeoutStartSec=180
 ```
+
+This example uses 224K, which leaves room for a desktop that uses up to ~1.29 GB of VRAM (a browser, a chat app and Steam). With a desktop under ~1.05 GB, 256K (`262,144`) also fits. For other setups, choose a row from [Context Limits on 16 GB](#context-limits-on-16-gb---prefill-batch-1024). Check `journalctl --user -u citron` for the VRAM warning after the first request.
+
+`WorkingDirectory` and `ExecStart` must point at your checkout. If you move the checkout, update both paths and run `systemctl --user daemon-reload`. Otherwise every request fails with `Errno::ENOENT` for `build/iq-tables.bin`. To rebuild the native extension after a move, delete `build/citron-native` first, because its CMake cache stores the old path.
 
 Enable the socket and verify:
 
@@ -203,11 +289,11 @@ Add Citron to `~/.config/opencode/opencode.json` and set it as the default model
       },
       "models": {
         "Qwen4 35B A3B GSQ-RCO": {
-          "name": "Qwen 4 35B-A3B (Citron 64k)",
+          "name": "Qwen 4 35B-A3B (Citron 224k)",
           "tool_call": true,
           "reasoning": true,
           "limit": {
-            "context": 65536,
+            "context": 229376,
             "output": 32768
           }
         }

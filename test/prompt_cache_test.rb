@@ -18,11 +18,18 @@ class PromptCacheTest < Minitest::Test
       @tokens.slice!(n..)
       raise 'wrong attention rows' unless @rows.first(n) == @tokens
     end
+    def prefetch(ids) = nil
     def prefill(ids)
       n = position
       @rows[n,ids.size] = ids
       @tokens.concat(ids)
       yield n,ids.size
+    end
+    # One candidate: sampling returns the input token.
+    def step(id)
+      @rows[position] = id
+      @tokens << id
+      [id,0.0].pack('L<e')
     end
     def transfer_kv(n, data=nil)
       if data
@@ -95,8 +102,70 @@ class PromptCacheTest < Minitest::Test
       assert_equal 0,warm(cache,[1,2,3,4])
       assert_equal 0,warm(cache,[5,6,7,8])
       assert_equal 3,warm(cache,[1,2,3,9])
-      @sampling = Citron::Sampling.new(temperature:0.5,top_k:4)
+      @sampling = Citron::Sampling.new(temperature:0.5,top_k:40)
       assert_equal 3,warm(cache,[1,2,3,4])
+    end
+  end
+
+  def with_counted_opens
+    opens = []
+    cache = Citron::PromptCache.new(nil,nil,32768)
+    open = lambda do |*, candidates:, **, &ready|
+      opens << candidates
+      ready.call(Target.new)
+    end
+    Citron::Qwen4Verifier.stub(:open, open) { yield cache, opens }
+  ensure
+    cache&.close
+  end
+
+  def test_greedy_and_smaller_top_k_share_the_resident_head
+    with_counted_opens do |cache, opens|
+      warm(cache,[1,2,3])
+      @sampling = Citron::Sampling.new(temperature:0)
+      warm(cache,[1,2,3,4])
+      @sampling = Citron::Sampling.new(temperature:0.5,top_k:4)
+      assert_equal 3,warm(cache,[1,2,3,4,5])
+      assert_equal [20],opens
+      @sampling = Citron::Sampling.new(top_k:40)
+      warm(cache,[1,2,3,4,5,6])
+      @sampling = Citron::Sampling.new(temperature:0)
+      warm(cache,[1,2,3,4,5,6,7])
+      assert_equal [20,40],opens
+    end
+  end
+
+  def test_quantized_kv_cache_reaches_the_graph
+    formats = []
+    cache = Citron::PromptCache.new(nil,nil,32768,kv_cache:{k: :q4, v: :q4})
+    open = lambda do |*, kv_cache:, **, &ready|
+      formats << kv_cache
+      ready.call(Target.new)
+    end
+    Citron::Qwen4Verifier.stub(:open, open) { warm(cache,[1,2,3]) }
+    assert_equal [{k: :q4, v: :q4}],formats
+  ensure
+    cache&.close
+  end
+
+  def test_kv_cache_formats
+    assert_equal({k: :q8, v: :q8},Citron::Qwen4.kv_cache_format)
+    assert_equal({k: :q8, v: :q4},Citron::Qwen4.kv_cache_format(v: 'q4'))
+    # Values carry less attention error than keys; no build reads Q4 keys with Q8 values.
+    assert_raises(ArgumentError) { Citron::Qwen4.kv_cache_format(k: :q4) }
+    assert_raises(ArgumentError) { Citron::Qwen4.kv_cache_format(v: :q2) }
+    assert_raises(ArgumentError) { Citron::PromptCache.new(nil,nil,32768,draft:'draft.gguf',kv_cache:{v: :q4}) }
+  end
+
+  def test_closed_client_keeps_the_resident_sequence
+    with_counted_opens do |cache, opens|
+      Citron::Vocab.stub(:eog?, false) do
+        assert_raises(Errno::EPIPE) do
+          cache.generate([1,2,3],4,sampling:@sampling,seed:1,reuse:true,key:'A') { raise Errno::EPIPE }
+        end
+        assert_equal 3,warm(cache,[1,2,3,4],'A')
+        assert_equal 1,opens.size
+      end
     end
   end
 end

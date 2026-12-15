@@ -1,12 +1,13 @@
 require_relative 'qwen4_prompt_graph'
 require_relative 'dflash2'
+require_relative 'vram'
 
 module Citron
   module Generation
     extend self
 
     def run(path, prompt, limit=nil, context_size: nil, gpu_index: nil, draft: nil, langfix: false, looped: nil, sampling: nil,
-            seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil, **sampling_options)
+            seed: draft ? 42 : 1, prefill_batch: nil, kv_cache: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil, **sampling_options)
       text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
       sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
       start = clock
@@ -16,7 +17,7 @@ module Citron
       vocab = Vocab.open(path)
       ids = Vocab.tokens(vocab, sampling.format_prompt(text))
       generate(model, vocab, ids, limit, sampling: sampling, capacity: capacity, draft: draft, langfix: langfix, looped: looped,
-               seed: seed, prefill_batch: prefill_batch, gpu_index: gpu_index, start: start,
+               seed: seed, prefill_batch: prefill_batch, kv_cache: kv_cache, gpu_index: gpu_index, start: start,
                dflash2_width: dflash2_width, dflash2_confidence: dflash2_confidence, dflash2_adaptive: dflash2_adaptive) do |id|
         STDOUT.write(Vocab.piece(vocab,id))
         STDOUT.flush
@@ -32,7 +33,7 @@ module Citron
     end
 
     def generate(model, vocab, ids, limit, sampling:, capacity:, draft: nil, langfix: false, looped: nil, seed: draft ? 42 : 1,
-                 gpu_index: nil, prefill_batch: nil, dflash2_width: nil, dflash2_confidence: nil,
+                 gpu_index: nil, prefill_batch: nil, kv_cache: nil, dflash2_width: nil, dflash2_confidence: nil,
                  dflash2_adaptive: nil, start: clock, &emit)
       raise ArgumentError, 'expected a positive output limit' if limit && !limit.positive?
       if !draft && [dflash2_confidence, dflash2_width, dflash2_adaptive].any? { |value| !value.nil? }
@@ -46,6 +47,9 @@ module Citron
       raise ArgumentError, '--dflash2-confidence must be between 0 and 1' unless confidence.between?(0,1)
       raise ArgumentError, 'adaptive verification requires greedy generation' if adaptive && !sampling.greedy_throughout?
       raise ArgumentError, 'DFlash2 needs a prefill batch of at least 8' if draft && prefill_batch && prefill_batch < 8
+      if draft && kv_cache && Qwen4.kv_cache_format(**kv_cache) != Qwen4.kv_cache_format
+        raise ArgumentError, 'a quantized K/V cache is not supported with DFlash2'
+      end
       available = capacity - ids.size
       raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?
       return if available.zero?
@@ -53,9 +57,9 @@ module Citron
       batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft, looped: looped)
       looped = Weights.loop_adapter(looped) if looped
       if draft
-        speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, &emit)
+        speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, kv_cache: kv_cache, &emit)
       else
-        ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, &emit)
+        ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, kv_cache: kv_cache, &emit)
       end
     end
 
@@ -82,14 +86,15 @@ module Citron
       end
     end
 
-    def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:)
+    def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:, kv_cache: nil)
       layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
       embedding = Qwen4Embedding.new(model)
-      graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1)
+      graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1,kv_cache:kv_cache)
       greedy = sampling.greedy_throughout?
       top_k = sampling.top_k
       rng = Random.new(seed)
       graphs << Qwen4.new(model, [], capacity, logits: true, langfix: langfix, greedy: greedy, candidates: greedy ? 0 : top_k, sampling: sampling)
+      VRAM.check(graphs) unless gpu_index
       phase = LangFixPhase.new(vocab,ids) if langfix
       with_groups(graphs, gpu_index) do |active|
         chain = active.map { |_,ctx,_| ctx }
@@ -103,6 +108,7 @@ module Citron
         full_times = Hash.new(0.0) if ENV['CITRON_PROFILE_PROMPT'] == 'full'
         widths = [[batch,1]] + graphs.first.tail_modes
         prompt_start = clock
+        embedding.prefetch(ids[0...-1])
         prefill_seconds = prompt_eval_seconds = nil
         widths.each do |width, mode|
           while width > 1 && pos+width < ids.size
@@ -187,19 +193,20 @@ module Citron
       embedding&.close
     end
 
-    def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:, width:, confidence:, adaptive:)
+    def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:, width:, confidence:, adaptive:, kv_cache: nil)
       adaptive = DFlash2::AdaptiveWindow.new if adaptive
       rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
       graph = DraftGraph.new(draft,width,target:model)
       taps = graph.taps
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
-      Qwen4Verifier.open(model,capacity,gpu_index:gpu_index,langfix:langfix,candidates:candidates,sampling:sampling,taps:taps,looped:looped,batch:batch,device_features:true,prompt_tokens:ids.size-1) do |v|
+      Qwen4Verifier.open(model,capacity,gpu_index:gpu_index,langfix:langfix,candidates:candidates,sampling:sampling,taps:taps,looped:looped,batch:batch,device_features:true,prompt_tokens:ids.size-1,kv_cache:kv_cache) do |v|
         graph.run(buffers:v.draft_buffers) do |handle|
           warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"
           start = clock
           times = Hash.new(0.0) if ENV['CITRON_PROFILE_PROMPT']=='full'
           timed_tokens = 0
           injection_seconds = 0.0
+          v.prefetch(ids[0...-1])
           v.prefill(ids[0...-1]) do |pos,n|
             if times && n==batch
               v.accumulate_prefill_times(times)

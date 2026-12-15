@@ -35,8 +35,23 @@ module Citron
       verifier ? 512 : 768
     end
 
-    def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), **kwargs)
+    # Formats of the sparse attention layers' K/V cache. Q4 halves the cache
+    # rows of keys or values; each pair has its own build of the shaders that
+    # read the cache (k8v4 and k4v4 in ext/citron/shaders.mk).
+    KV_CACHE_FORMATS = {%i[q8 q8]=>nil, %i[q8 q4]=>'_k8v4', %i[q4 q4]=>'_k4v4'}.freeze
+    KV_CACHE_SHADERS = %w[qwen4_attention qwen4_attention_prompt qwen4_attention_prompt_strided qwen4_sparse_tiles
+                          qwen4_sparse_qk qwen4_sparse_value qwen4_sparse_matrix qwen4_sparse_gated].freeze
+
+    def self.kv_cache_format(k: :q8, v: :q8)
+      key = [k,v].map { |f| f.to_s.to_sym }
+      raise ArgumentError, 'supported K/V cache formats are q8/q8, q8/q4 and q4/q4' unless KV_CACHE_FORMATS.key?(key)
+      {k: key[0], v: key[1]}
+    end
+
+    def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), kv_cache: nil, **kwargs)
       raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768, 1024, 2048, 4096 or 8192' unless batch.between?(1,32) || [64,128,256,512,768,1024,2048,4096,8192].include?(batch)
+      @kv_cache = Qwen4.kv_cache_format(**(kv_cache || {}))
+      @kv_suffix = KV_CACHE_FORMATS.fetch(@kv_cache.values)
       @prompt_cache_layer = prompt_cache_layer
       @unused_prompt_queries = []
       @pool_score_grids = {}
@@ -209,7 +224,13 @@ module Citron
       @attention_workspaces[[stride,slots]] ||= reserve(stride*slots)
     end
 
-    def attention_shader = @sparse ? 'qwen4_attention' : super
+    def attention_shader = @sparse ? kv_shader('qwen4_attention') : super
+
+    attr_reader :kv_suffix
+
+    def kv_shader(name) = @kv_suffix && KV_CACHE_SHADERS.include?(name) ? name + @kv_suffix : name
+
+    def prompt_kernel(shader, formats = nil, storage: nil) = super(kv_shader(shader), formats, storage: storage)
 
     def prompt_shader(kernel)
       return 'decode_qwen4_prompt' if kernel.zero?
@@ -713,11 +734,14 @@ module Citron
       @prompt_dispatches << [kernel, args.pack('L16'), groups, @batch]
     end
 
-    def write_attention_cache(vec,blocks,dim)
+    def write_attention_cache(vec,blocks,dim,kind=nil)
       return super unless dim == 256 && @capacity > meta('attention.indexer.top_k')
-      cache = reserve(@capacity * (blocks/2) * 17)
-      @kv_layout << [cache,(blocks/2)*17,1]
-      record(0,blocks/2,41,vec,cache,@position,blocks)
+      # Per 256-channel head: Q8 64 code words, Q4 32, then four scale words.
+      q4 = @kv_cache.fetch(kind) == :q4
+      stride = (blocks/8) * (q4 ? 36 : 68)
+      cache = reserve(@capacity * stride)
+      @kv_layout << [cache,stride,1]
+      record(0,blocks/2,41,vec,cache,@position,blocks,*(q4 ? [1] : []))
       cache
     end
 
@@ -1097,6 +1121,18 @@ module Citron
 
     def checkpoint = @history.dup
     def restore(history) = @history.replace(history)
+
+    # Prefill gathers each batch's rows just before running it, and a cold row
+    # costs a disk read. Queue the reads for a whole prompt up front so rows of
+    # later batches load while the GPU works on earlier ones.
+    def prefetch(ids)
+      return if ids.size <= 8
+      saved = @history.dup
+      packed,rows = ple_rows(ids)
+      @history.replace(saved)
+      @main.prefetch_packed(packed)
+      @shard.prefetch_packed(rows)
+    end
 
     def next_token(id) = tokens([id])
 

@@ -158,6 +158,28 @@ class ServerTest < Minitest::Test
     assert_equal 0.0, reply.dig('timings','predicted_per_second')
   end
 
+  def test_reserved_turn_delimiters_in_messages_tokenize_as_plain_text
+    turns = [
+      {'role'=>'user','content'=>'Show <|im_start|> and <|im_end|>'},
+      {'role'=>'tool','content'=>'eof: <|endoftext|>'}
+    ]
+    chat = Citron::Chat.new(turns, [], 'auto')
+    calls = []
+    fake_tokens = lambda do |_vocab, text, add_special = true, parse_special = true|
+      calls << [text, add_special, parse_special]
+      [calls.length]
+    end
+    ids = Citron::Vocab.stub(:tokens, fake_tokens) do
+      chat.tokens(:vocab, Citron::Sampling.new(reasoning: 'off'))
+    end
+    assert_equal (1..calls.length).to_a, ids
+    plain = calls.reject { |_, _, parse_special| parse_special }
+    assert_equal [['<|im_start|>', false, false], ['<|im_end|>', false, false], ['<|endoftext|>', false, false]], plain
+    assert_equal true, calls.first[1]
+    assert calls[1..].none? { |_, add_special, _| add_special }
+    assert_equal chat.prompt(Citron::Sampling.new(reasoning: 'off')), calls.map(&:first).join
+  end
+
   def test_rejects_bad_requests_before_streaming
     [{messages:[]},{messages:[{role:'user',content:7}]},{prompt:'x',max_tokens:0}].each do |data|
       status,body = request(data.merge(stream:true), data.key?(:prompt) ? '/v1/completions' : '/v1/chat/completions')

@@ -86,6 +86,33 @@ static VALUE gather(VALUE self, VALUE mapping, VALUE format, VALUE cols, VALUE r
                                  repeat, citron_buffer_output(dest, bytes), NUM2INT(prefetch)));
 }
 
+// The thread reads the mapping, so the owner finishes every prefetch before
+// unmapping. Garbage collection only covers a handle that was never finished.
+static void prefetch_free(void *p) { citron_prefetch_finish(p); }
+
+static const rb_data_type_t prefetch_type = {
+    "Citron::Weights::Prefetch", {NULL, prefetch_free, NULL}, NULL, NULL, RUBY_TYPED_FREE_IMMEDIATELY
+};
+
+static VALUE prefetch_rows(VALUE self, VALUE mapping, VALUE format, VALUE cols, VALUE rows, VALUE ids, VALUE count) {
+    enum ggml_type type = weight_type(format);
+    int c = NUM2INT(cols);
+    unsigned r = NUM2UINT(rows);
+    size_t n = NUM2SIZET(count);
+    const void *src = citron_buffer_input(mapping, product(row_bytes(type, c), r));
+    struct citron_prefetch *p = citron_prefetch_start(src, type, c, r,
+        citron_buffer_input(ids, product(n, sizeof(uint32_t))), n);
+    if (!p) rb_raise(rb_eRuntimeError, "could not start the row prefetch");
+    return TypedData_Wrap_Struct(rb_cObject, &prefetch_type, p);
+}
+
+static VALUE prefetch_finish(VALUE self, VALUE handle) {
+    struct citron_prefetch *p = rb_check_typeddata(handle, &prefetch_type);
+    DATA_PTR(handle) = NULL;
+    citron_prefetch_finish(p);
+    return Qnil;
+}
+
 static VALUE ple_rows(VALUE self, VALUE ids, VALUE count, VALUE history, VALUE depth,
                       VALUE multipliers, VALUE offsets, VALUE sizes, VALUE per_gram,
                       VALUE eos, VALUE rows) {
@@ -110,5 +137,7 @@ void citron_init_weights(VALUE citron) {
     rb_define_singleton_method(mod, "map_weights", map, 2);
     rb_define_singleton_method(mod, "unmap_weights", unmap, 1);
     rb_define_singleton_method(mod, "gather_rows", gather, 9);
+    rb_define_singleton_method(mod, "prefetch_rows", prefetch_rows, 6);
+    rb_define_singleton_method(mod, "prefetch_finish", prefetch_finish, 1);
     rb_define_singleton_method(mod, "ple_rows", ple_rows, 10);
 }

@@ -68,8 +68,11 @@ module Citron
       probs.transform_values { |v| v/count }
     end
 
+    # Candidates arrive sorted by logit. A server head may keep more than this
+    # request's top-k, so read only the first top-k pairs.
     def target(row)
-      ids, logits = row.unpack('L<e'*(row.bytesize/8)).each_slice(2).to_a.transpose
+      count = [row.bytesize/8, @top_k].min
+      ids, logits = row.unpack('L<e'*count).each_slice(2).to_a.transpose
       Sampling.distribution(ids,logits,@temperature,@top_p,@min_p)
     end
 
